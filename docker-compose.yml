@@ -1,0 +1,378 @@
+version: '3.8'
+
+# =============================================================================
+# FEPA Complete Production Docker Compose
+# =============================================================================
+# Deployment cho VPS - Gộp tất cả services và infrastructure
+# 
+# Sử dụng:
+#   docker-compose up -d
+#   docker-compose logs -f
+#   docker-compose down
+# =============================================================================
+
+services:
+  # =========================================================================
+  # INFRASTRUCTURE SERVICES
+  # =========================================================================
+
+  # MongoDB - Auth, Notification, Payment, Subscription Services
+  mongodb:
+    image: mongo:7-jammy
+    container_name: fepa-mongodb
+    ports:
+      - "27017:27017"
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=fepa
+      - MONGO_INITDB_ROOT_PASSWORD=fepa123
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - fepa-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # PostgreSQL - Expense, Budget, Blog, OCR, AI Services
+  postgres:
+    image: postgres:15-alpine
+    container_name: fepa-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=fepa
+      - POSTGRES_PASSWORD=fepa123
+      - POSTGRES_DB=fepa_db
+      - POSTGRES_MULTIPLE_DATABASES=fepa_expense,fepa_budget,fepa_blog,fepa_ocr,fepa_ai
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deployment/init-multiple-dbs.sh:/docker-entrypoint-initdb.d/init-multiple-dbs.sh
+    networks:
+      - fepa-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fepa"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # RabbitMQ Message Broker
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: fepa-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      - RABBITMQ_DEFAULT_USER=fepa
+      - RABBITMQ_DEFAULT_PASS=fepa123
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - fepa-network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # =========================================================================
+  # MICROSERVICES
+  # =========================================================================
+
+  # API Gateway (Entry point)
+  api-gateway:
+    build:
+      context: ./api-gateway
+      dockerfile: Dockerfile
+    container_name: fepa-api-gateway
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
+      - AUTH_SERVICE_HOST=fepa-auth-service
+      - AUTH_SERVICE_PORT=3001
+      - SUBSCRIPTION_SERVICE_HOST=fepa-subscription-service
+      - SUBSCRIPTION_SERVICE_PORT=3005
+      - PAYMENT_SERVICE_HOST=fepa-payment-service
+      - PAYMENT_SERVICE_PORT=3101
+      - NOTIFICATION_SERVICE_HOST=fepa-notification-service
+      - NOTIFICATION_SERVICE_PORT=3006
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      auth-service:
+        condition: service_started
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Auth Service (Express.js + MongoDB)
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    container_name: fepa-auth-service
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - MONGO_URL=mongodb://fepa:fepa123@fepa-mongodb:27017/fepa_auth?authSource=admin
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:-fepa-refresh-key}
+      - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
+      - EMAIL_USER=${EMAIL_USER}
+      - EMAIL_PASS=${EMAIL_PASS}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Expense Service
+  expense-service:
+    build:
+      context: ./expense-service
+      dockerfile: Dockerfile
+    container_name: fepa-expense-service
+    ports:
+      - "3002:3002"
+    environment:
+      - NODE_ENV=production
+      - PORT=3002
+      - DATABASE_URL=postgresql://fepa:fepa123@fepa-postgres:5432/fepa_expense
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-7d}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Budget Service
+  budget-service:
+    build:
+      context: ./budget-service
+      dockerfile: Dockerfile
+    container_name: fepa-budget-service
+    ports:
+      - "3003:3003"
+    environment:
+      - NODE_ENV=production
+      - PORT=3003
+      - DATABASE_URL=postgresql://fepa:fepa123@fepa-postgres:5432/fepa_budget
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-7d}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Blog Service
+  blog-service:
+    build:
+      context: ./blog-service
+      dockerfile: Dockerfile
+    container_name: fepa-blog-service
+    ports:
+      - "3004:3004"
+    environment:
+      - NODE_ENV=production
+      - PORT=3004
+      - DATABASE_URL=postgresql://fepa:fepa123@fepa-postgres:5432/fepa_blog
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-7d}
+      - UPLOAD_DIR=/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - blog-uploads:/app/uploads
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Subscription Service
+  subscription-service:
+    build:
+      context: ./subscription-service
+      dockerfile: Dockerfile
+    container_name: fepa-subscription-service
+    ports:
+      - "3005:3005"
+    environment:
+      - NODE_ENV=production
+      - PORT=3005
+      - MONGO_URL=mongodb://fepa:fepa123@fepa-mongodb:27017/fepa_subscription?authSource=admin
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Notification Service
+  notification-service:
+    build:
+      context: ./notification-service
+      dockerfile: Dockerfile
+    container_name: fepa-notification-service
+    ports:
+      - "3006:3006"
+    environment:
+      - NODE_ENV=production
+      - PORT=3006
+      - MONGO_URL=mongodb://fepa:fepa123@fepa-mongodb:27017/fepa_notification?authSource=admin
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: unless-stopped
+
+  # OCR Service
+  ocr-service:
+    build:
+      context: ./ocr-service
+      dockerfile: Dockerfile
+    container_name: fepa-ocr-service
+    ports:
+      - "3007:3007"
+    environment:
+      - NODE_ENV=production
+      - PORT=3007
+      - DATABASE_URL=postgresql://fepa:fepa123@fepa-postgres:5432/fepa_ocr
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-7d}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # AI Service
+  ai-service:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    container_name: fepa-ai-service
+    ports:
+      - "3008:3008"
+    environment:
+      - NODE_ENV=production
+      - PORT=3008
+      - DATABASE_URL=postgresql://fepa:fepa123@fepa-postgres:5432/fepa_ai
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-7d}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL}
+      - AI_CONFIDENCE_THRESHOLD=0.7
+      - ANOMALY_ZSCORE_THRESHOLD=2.5
+      - BUDGET_ALERT_THRESHOLDS=50,80,100
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: on-failure
+
+  # Payment Service
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: Dockerfile
+    container_name: fepa-payment-service
+    ports:
+      - "3101:3101"
+    environment:
+      - NODE_ENV=production
+      - PORT=3101
+      - MONGO_URL=mongodb://fepa:fepa123@fepa-mongodb:27017/fepa_payment?authSource=admin
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - VNP_TMN_CODE=${VNP_TMN_CODE}
+      - VNP_HASH_SECRET=${VNP_HASH_SECRET}
+      - VNP_URL=${VNP_URL}
+      - VNP_RETURN_URL=${VNP_RETURN_URL}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: unless-stopped
+
+  # Socket Gateway
+  socket-gateway:
+    build:
+      context: ./socket-gateway
+      dockerfile: Dockerfile
+    container_name: fepa-socket-gateway
+    ports:
+      - "3102:3102"
+    environment:
+      - NODE_ENV=production
+      - PORT=3102
+      - CORS_ORIGIN=${CORS_ORIGIN:-*}
+      - RABBITMQ_URL=amqp://fepa:fepa123@fepa-rabbitmq:5672
+      - JWT_SECRET=${JWT_SECRET:-fepa-key}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fepa-network
+    restart: unless-stopped
+
+networks:
+  fepa-network:
+    name: fepa-network
+    driver: bridge
+
+volumes:
+  mongodb_data:
+  postgres_data:
+  rabbitmq_data:
+  blog-uploads:
+    name: blog-uploads
